@@ -244,7 +244,7 @@ if (fs.existsSync(fixCheckpointFile)) {
         file, verdict: res.verdict, lastError: res.lastError, failed: res.failed, runs: res.runs,
         targetDir, statePath, log, publishRepo, verifyRuns
       });
-      state.fixes[file] = outcome;
+      state.fixes[file] = { ...outcome, verdict: res.verdict };
       atomicWrite(stateFile, JSON.stringify(state));
       log("finding", outcome);
     }
@@ -353,12 +353,14 @@ while (Date.now() < endProcessTime) {
 
       for (const [file, res] of Object.entries(cycleOutput)) {
         if ((res.verdict === "flaky" || res.verdict === "broken") && !state.fixes[file]) {
-          if (Object.keys(state.fixes).length < maxFixes) {
+          const brokenCount = Object.values(state.fixes).filter(f => f.verdict === "broken").length;
+          const isBroken = res.verdict === "broken";
+          if (Object.keys(state.fixes).length < maxFixes && (!isBroken || brokenCount < 1)) {
             const outcome = await handleFinding({
               file, verdict: res.verdict, lastError: res.lastError, failed: res.failed, runs: res.runs,
               targetDir, statePath, log, publishRepo, verifyRuns
             });
-            state.fixes[file] = outcome;
+            state.fixes[file] = { ...outcome, verdict: res.verdict };
             atomicWrite(stateFile, JSON.stringify(state));
             log("finding", outcome);
           }
