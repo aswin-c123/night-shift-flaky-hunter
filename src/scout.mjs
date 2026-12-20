@@ -9,7 +9,7 @@ if (args.length < 3 || !args[0] || !args[1] || !args[2]) {
 }
 
 const [testFile, runsArg, outFile] = args;
-const targetRuns = parseInt(runsArg, 10);
+const targetRuns = Number.parseInt(runsArg, 10);
 
 fs.mkdirSync(path.dirname(outFile), { recursive: true });
 

@@ -3,27 +3,32 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { handleFinding, morningReport } from "./crew.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const scoutMjsPath = path.resolve(__dirname, "scout.mjs");
 
 function usage() {
-  console.log("Usage: node --env-file=.env src/night.mjs --target <dir> [--hours 6] [--parallel 4] [--runs 5] [--state .omega/night] [--log runs/night.jsonl] [--report reports/morning-report.md] [--max-files N]");
+  console.log("Usage: node --env-file=.env src/night.mjs --target <dir> [--hours 6] [--parallel 4] [--runs 5] [--state .omega/night] [--log runs/night.jsonl] [--report reports/morning-report.md] [--max-files N] [--publish-repo owner/name] [--max-fixes 3] [--verify-runs 30]");
 }
 
 const args = process.argv.slice(2);
 let targetDir, hours = 6, parallel = 4, runs = 5, statePath = ".omega/night", logPath = "runs/night.jsonl", reportPath = "reports/morning-report.md", maxFiles;
+let publishRepo, maxFixes = 3, verifyRuns = 30;
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--target") targetDir = args[++i];
-  else if (args[i] === "--hours") hours = parseFloat(args[++i]);
-  else if (args[i] === "--parallel") parallel = parseInt(args[++i], 10);
-  else if (args[i] === "--runs") runs = parseInt(args[++i], 10);
+  else if (args[i] === "--hours") hours = Number.parseFloat(args[++i]);
+  else if (args[i] === "--parallel") parallel = Number.parseInt(args[++i], 10);
+  else if (args[i] === "--runs") runs = Number.parseInt(args[++i], 10);
   else if (args[i] === "--state") statePath = args[++i];
   else if (args[i] === "--log") logPath = args[++i];
   else if (args[i] === "--report") reportPath = args[++i];
-  else if (args[i] === "--max-files") maxFiles = parseInt(args[++i], 10);
+  else if (args[i] === "--max-files") maxFiles = Number.parseInt(args[++i], 10);
+  else if (args[i] === "--publish-repo") publishRepo = args[++i];
+  else if (args[i] === "--max-fixes") maxFixes = Number.parseInt(args[++i], 10);
+  else if (args[i] === "--verify-runs") verifyRuns = Number.parseInt(args[++i], 10);
 }
 
 if (!targetDir) {
@@ -82,10 +87,11 @@ if (maxFiles !== undefined) {
 }
 
 const stateFile = path.join(statePath, "state.json");
-let state = { cycle: 0, nextIndex: 0, done: {}, results: {} };
+let state = { cycle: 0, nextIndex: 0, done: {}, results: {}, fixes: {} };
 if (fs.existsSync(stateFile)) {
   try {
     state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    state.fixes ||= {};
   } catch (e) {
     log("error", { message: "Failed to read state file, using default state." });
   }
@@ -104,9 +110,12 @@ const scoutTool = tool({
       const outFile = path.join(statePath, "results", file.replace(/\//g, "__") + ".jsonl");
       fs.mkdirSync(path.dirname(outFile), { recursive: true });
       return new Promise((resolve) => {
+        const env = { ...process.env };
+        delete env.GEMINI_API_KEY;
         const child = spawn(process.execPath, [scoutMjsPath, file, String(goal), outFile], {
           cwd: targetDir,
-          stdio: "ignore"
+          stdio: "ignore",
+          env
         });
         child.on("exit", resolve);
       });
@@ -224,12 +233,56 @@ const endProcessTime = startProcessTime + (hours * 3600 * 1000);
 
 log("start", { hours, files: allFiles.length, pid: process.pid });
 
+const fixCheckpointFile = path.join(statePath, "fix-checkpoint.json");
+if (fs.existsSync(fixCheckpointFile)) {
+  try {
+    const cp = JSON.parse(fs.readFileSync(fixCheckpointFile, "utf8"));
+    if (cp.state?.input?.file && cp.nextNodeIds?.length > 0) {
+      const file = cp.state.input.file;
+      const res = state.results[file] || {};
+      const outcome = await handleFinding({
+        file, verdict: res.verdict, lastError: res.lastError, failed: res.failed, runs: res.runs,
+        targetDir, statePath, log, publishRepo, verifyRuns
+      });
+      state.fixes[file] = outcome;
+      atomicWrite(stateFile, JSON.stringify(state));
+      log("finding", outcome);
+    }
+  } catch (e) {
+    log("error", { message: "Failed to resume fix checkpoint: " + e.message });
+  }
+}
+
 let cyclesExecuted = 0;
+
+async function stop(reason) {
+  const resultsNotStable = {};
+  for (const [file, res] of Object.entries(state.results)) {
+    if (res.verdict !== "stable") {
+      const { lastError, ...rest } = res;
+      resultsNotStable[file] = rest;
+    }
+  }
+
+  await morningReport({
+    reportPath,
+    facts: {
+      cycles: cyclesExecuted,
+      filesChecked: Object.keys(state.results).length,
+      testRuns: Object.values(state.results).reduce((acc, r) => acc + (r.runs || 0), 0),
+      results: resultsNotStable,
+      fixes: state.fixes
+    },
+    log
+  });
+
+  log("stop", { reason, cycles: cyclesExecuted });
+  process.exit(0);
+}
 
 while (Date.now() < endProcessTime) {
   if (allFiles.length === 0) {
-    log("stop", { reason: "no tests found", cycles: cyclesExecuted });
-    process.exit(0);
+    await stop("no tests found");
   }
 
   let batch;
@@ -297,6 +350,20 @@ while (Date.now() < endProcessTime) {
         results: cycleOutput,
         seconds: (Date.now() - cycleStartTime) / 1000
       });
+
+      for (const [file, res] of Object.entries(cycleOutput)) {
+        if ((res.verdict === "flaky" || res.verdict === "broken") && !state.fixes[file]) {
+          if (Object.keys(state.fixes).length < maxFixes) {
+            const outcome = await handleFinding({
+              file, verdict: res.verdict, lastError: res.lastError, failed: res.failed, runs: res.runs,
+              targetDir, statePath, log, publishRepo, verifyRuns
+            });
+            state.fixes[file] = outcome;
+            atomicWrite(stateFile, JSON.stringify(state));
+            log("finding", outcome);
+          }
+        }
+      }
     } else {
       const errorStep = (cycleResult.steps || []).find(s => s.error);
       throw new Error(errorStep ? JSON.stringify(errorStep.error) : "Workflow failed");
@@ -311,5 +378,4 @@ while (Date.now() < endProcessTime) {
   cyclesExecuted++;
 }
 
-log("stop", { reason: "timeout", cycles: cyclesExecuted });
-process.exit(0);
+await stop("timeout");
