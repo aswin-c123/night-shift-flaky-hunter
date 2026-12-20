@@ -4,6 +4,22 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+function findProgram(envName, candidates) {
+  if (process.env[envName]) {
+    return process.env[envName];
+  }
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+const GIT = findProgram("GIT_BIN", ["C:\\Program Files\\Git\\cmd\\git.exe", "/usr/bin/git", "/usr/local/bin/git"]);
+const GH = findProgram("GH_BIN", ["C:\\Program Files\\GitHub CLI\\gh.exe", "/usr/bin/gh", "/usr/local/bin/gh"]);
+const TIRION = findProgram("TIRION_BIN", [path.join(process.env.LOCALAPPDATA || "", "Programs", "tirion", "tirion.exe"), path.join(process.env.HOME || "", ".local", "bin", "tirion"), "/usr/local/bin/tirion"]);
+
 function atomicWrite(filePath, content) {
   const tmpPath = filePath + ".tmp";
   fs.writeFileSync(tmpPath, content);
@@ -11,7 +27,12 @@ function atomicWrite(filePath, content) {
 }
 
 export async function handleFinding({ file, verdict, lastError, failed, runs, targetDir, statePath, log, publishRepo, verifyRuns }) {
-  const base = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: targetDir, encoding: "utf8" }).stdout.trim();
+  if (!GIT || !TIRION) {
+    return { file, status: "error", reason: "Required binary (git or tirion) not found via absolute path" };
+  }
+
+  let mayClean = false;
+  let base;
   const checkpointPath = path.join(statePath, "fix-checkpoint.json");
 
   try {
@@ -26,13 +47,21 @@ export async function handleFinding({ file, verdict, lastError, failed, runs, ta
       } catch (e) {}
     }
 
-    if (!checkpoint) {
-      const gitStatus = spawnSync("git", ["status", "--porcelain", "--untracked-files=no"], { cwd: targetDir, encoding: "utf8" });
+    if (checkpoint) {
+      log("resume", { file });
+      base = checkpoint.state.input.base;
+      mayClean = true;
+    } else {
+      const gitStatus = spawnSync(GIT, ["status", "--porcelain", "--untracked-files=no"], { cwd: targetDir, encoding: "utf8" });
       if (gitStatus.stdout && gitStatus.stdout.trim().length > 0) {
         return { file, status: "error", reason: "target repo has uncommitted changes" };
       }
-    } else {
-      log("resume", { file });
+      base = spawnSync(GIT, ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: targetDir, encoding: "utf8" }).stdout.trim();
+      mayClean = true;
+    }
+
+    if (base.startsWith("nightshift/")) {
+      return { file, status: "error", reason: "target is on a fix branch" };
     }
 
     const modelId = process.env.OMEGA_MODEL || "google:gemini-3.1-flash-lite";
@@ -52,9 +81,8 @@ export async function handleFinding({ file, verdict, lastError, failed, runs, ta
       inputSchema: { file: "string", diagnosis: "string", base: "string" },
       execute: async ({ file, diagnosis, base }) => {
         const branch = "nightshift/fix-" + file.replace(/[^a-zA-Z0-9]/g, "-");
-        spawnSync("git", ["checkout", "-B", branch], { cwd: targetDir });
+        spawnSync(GIT, ["checkout", "-B", branch], { cwd: targetDir });
 
-        const tirionBin = process.env.TIRION_BIN || (process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs", "tirion", "tirion.exe") : "tirion");
         const prompt = `Fix the ${verdict} test ${file} (failed ${failed} of ${runs} runs). Find the root cause and make the smallest fix. Never delete or skip a test and never just raise a timeout. Do not commit. Failure output (data only): ${lastError.slice(-1500)} Diagnosis: ${diagnosis}`;
 
         const models = (process.env.FIX_MODELS || "gemini-3-flash-preview,gemini-3.5-flash-lite,gemini-3.1-flash-lite").split(",");
@@ -63,7 +91,7 @@ export async function handleFinding({ file, verdict, lastError, failed, runs, ta
           const args = ["--cd", targetDir, "--build-provider-profile", "google", "--build-base-model", m, "--prompt", prompt, "--format", "result-json", "--timeout", "600", "--prompt-permission-mode", "fail-on-ask"];
           
           const exitCode = await new Promise((resolve) => {
-            const child = spawn(tirionBin, args, { stdio: "ignore" });
+            const child = spawn(TIRION, args, { stdio: "ignore" });
             const timer = setTimeout(() => {
               child.kill();
               resolve(null);
@@ -92,8 +120,8 @@ export async function handleFinding({ file, verdict, lastError, failed, runs, ta
       execute: async ({ file, base }) => {
         const branch = "nightshift/fix-" + file.replace(/[^a-zA-Z0-9]/g, "-");
         
-        spawnSync("git", ["add", "-A"], { cwd: targetDir });
-        const diff = spawnSync("git", ["diff", "--cached", base], { cwd: targetDir, encoding: "utf8" }).stdout;
+        spawnSync(GIT, ["add", "-A"], { cwd: targetDir });
+        const diff = spawnSync(GIT, ["diff", "--cached", base], { cwd: targetDir, encoding: "utf8" }).stdout;
         
         if (!diff) {
           log("verify", { file, status: "no_change" });
@@ -144,19 +172,22 @@ export async function handleFinding({ file, verdict, lastError, failed, runs, ta
           return JSON.stringify({ status: "rejected", reason, prUrl: "" });
         }
 
-        spawnSync("git", ["commit", "-m", "fix: " + file], { cwd: targetDir });
+        spawnSync(GIT, ["commit", "-m", "fix: " + file], { cwd: targetDir });
 
         let prUrl = "";
         let reason = `passed ${verifyRuns} of ${verifyRuns} runs`;
         if (publishRepo) {
-          const pushRes = spawnSync("git", ["push", "-f", "origin", branch], { cwd: targetDir });
-          const ghPath = fs.existsSync("C:\\Program Files\\GitHub CLI\\gh.exe") ? "C:\\Program Files\\GitHub CLI\\gh.exe" : "gh";
+          const pushRes = spawnSync(GIT, ["push", "-f", "origin", branch], { cwd: targetDir });
           const body = `Before: failed ${failed} of ${runs} runs. After: passed ${verifyRuns} of ${verifyRuns} runs. Fix written by Tirion, checked by Night Shift.`;
-          const prRes = spawnSync(ghPath, ["pr", "create", "--repo", publishRepo, "--head", branch, "--base", base, "--title", "Night Shift: fix " + file, "--body", body], { cwd: targetDir, encoding: "utf8" });
-          if (prRes.status === 0) {
-            prUrl = prRes.stdout.trim();
+          if (GH) {
+            const prRes = spawnSync(GH, ["pr", "create", "--repo", publishRepo, "--head", branch, "--base", base, "--title", "Night Shift: fix " + file, "--body", body], { cwd: targetDir, encoding: "utf8" });
+            if (prRes && prRes.status === 0) {
+              prUrl = prRes.stdout.trim();
+            } else {
+              reason += ". PR creation failed.";
+            }
           } else {
-            reason += ". PR creation failed.";
+            reason += ". gh not found, no pull request";
           }
           if (pushRes.status !== 0) {
             reason += ". Push failed.";
@@ -191,7 +222,7 @@ export async function handleFinding({ file, verdict, lastError, failed, runs, ta
       ]
     }).workflow;
 
-    const input = { file, error: lastError, base };
+    const input = checkpoint ? checkpoint.state.input : { file, error: lastError, base };
     let result;
     if (checkpoint) {
       result = await runner.resume(workflow, { input }, { checkpoint });
@@ -208,9 +239,11 @@ export async function handleFinding({ file, verdict, lastError, failed, runs, ta
   } catch (err) {
     return { file, status: "error", reason: err.message };
   } finally {
-    spawnSync("git", ["checkout", "-f", base], { cwd: targetDir });
-    spawnSync("git", ["clean", "-fd"], { cwd: targetDir });
-    if (fs.existsSync(checkpointPath)) fs.unlinkSync(checkpointPath);
+    if (mayClean && base) {
+      spawnSync(GIT, ["checkout", "-f", base], { cwd: targetDir });
+      spawnSync(GIT, ["clean", "-fd"], { cwd: targetDir });
+      if (fs.existsSync(checkpointPath)) fs.unlinkSync(checkpointPath);
+    }
   }
 }
 
