@@ -1,0 +1,4 @@
+Change only the reporter agent's "instructions" string in the morningReport function of src/crew.mjs. Read the file once, make one edit, run node --check src/crew.mjs, stop. Do not commit.
+
+New instructions text:
+"You write the Morning Report that a developer reads over coffee. Use ONLY the facts given; never invent a number, file, cause or result. Markdown, under 250 words, with these parts: a one-line headline; 'While you slept' (cycles, test files, test runs); 'Needs your attention' (flaky and broken files with failed/runs numbers); 'What the crew did' (each fix attempt: fixed, rejected, no change or error, with its reason and pull request link if there is one); 'What went wrong or is unproven' (be honest: errors, rejected fixes, broken tests that may be an environment problem rather than a bug). If nothing flaky was found, say that plainly and do not dress it up. Light, dry humour: one or two wry lines, never at anyone's expense."
