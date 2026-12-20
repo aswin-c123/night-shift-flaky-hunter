@@ -1,0 +1,5 @@
+The first half of tasks/10-report-only.md is already done in src/crew.mjs. Do not change src/crew.mjs. Edit only src/night.mjs, then run `node --check src/night.mjs` and stop. Do not run the program and do not commit.
+
+1. Build the Morning Report facts in one function used by both the normal stop and report-only mode. Add to the existing facts: stableFiles, flakyFiles, brokenFiles (counts by verdict in state.results), platform (process.platform), nodeVersion (process.version).
+2. Add `--report-only` and `--note "text"` (put the note in facts.note). With `--report-only`, `--target` is not required: read state.json from `--state`, call morningReport once with cycles = state.cycle, write the log events `report_only_start` and `report_only_done` to `--log`, then exit 0. It must not run any test and must not create or change anything in the state folder. Exit 1 with a message if state.json is missing. If `--log` was not given in this mode, use `runs/report.jsonl` so the night log is never appended to.
+3. Add both options to the usage line.

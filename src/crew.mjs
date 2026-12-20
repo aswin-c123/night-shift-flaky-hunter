@@ -248,44 +248,55 @@ export async function handleFinding({ file, verdict, lastError, failed, runs, ta
 }
 
 export async function morningReport({ reportPath, facts, log }) {
-  try {
-    const modelId = process.env.OMEGA_MODEL || "google:gemini-3.1-flash-lite";
-    const model = createProviderFromModel(modelId);
+  const models = [process.env.OMEGA_MODEL || "google:gemini-3.1-flash-lite", "google:gemini-3.5-flash-lite"];
+  let lastErrorMsg = "Unknown error";
 
-    const reporterAgent = {
-      id: "reporter",
-      name: "Reporter",
-      instructions: "You write the Morning Report that a developer reads over coffee. Use ONLY the facts given; never invent a number, file, cause or result. Markdown, under 250 words, with these parts: a one-line headline; 'While you slept' (cycles, test files, test runs); 'Needs your attention' (flaky and broken files with failed/runs numbers); 'What the crew did' (each fix attempt: fixed, rejected, no change or error, with its reason and pull request link if there is one); 'What went wrong or is unproven' (be honest: errors, rejected fixes, broken tests that may be an environment problem rather than a bug). If nothing flaky was found, say that plainly and do not dress it up. Light, dry humour: one or two wry lines, never at anyone's expense.",
-      model: model.id,
-      tools: []
-    };
+  for (const modelId of models) {
+    try {
+      const model = createProviderFromModel(modelId);
 
-    const runtime = new OmegaRuntime({ tools: new ToolRegistry(), providers: new ProviderRegistry().register(model) });
-    const runner = new AgentWorkflowRunner({ runtime, agents: [reporterAgent] });
+      const reporterAgent = {
+        id: "reporter",
+        name: "Reporter",
+        instructions: "You write the Morning Report that a developer reads over coffee. Use ONLY the facts given; never invent a number, file, cause or result. Markdown, under 250 words, with these parts: a one-line headline; 'While you slept' (cycles, test files, test runs); 'Needs your attention' (flaky and broken files with failed/runs numbers); 'What the crew did' (each fix attempt: fixed, rejected, no change or error, with its reason and pull request link if there is one); 'What went wrong or is unproven' (be honest: errors, rejected fixes, broken tests that may be an environment problem rather than a bug). If nothing flaky was found, say that plainly and do not dress it up. Light, dry humour: one or two wry lines, never at anyone's expense. Always state how many files were stable (stableFiles); never say that everything or the whole suite failed when stableFiles is above 0. Files that failed every run may be an environment problem on this platform; say that this is unproven.",
+        model: model.id,
+        tools: []
+      };
 
-    const workflow = defineWorkflow({
-      id: "morning-report",
-      name: "Morning Report",
-      steps: [
-        inputStep(),
-        agentStep("reporter", reporterAgent, { input: "Facts: {{input.facts}}" }),
-        outputStep("final", { inputFrom: "nodes.reporter.content" })
-      ]
-    }).workflow;
+      const runtime = new OmegaRuntime({ tools: new ToolRegistry(), providers: new ProviderRegistry().register(model) });
+      const runner = new AgentWorkflowRunner({ runtime, agents: [reporterAgent] });
 
-    const result = await runner.run(workflow, { input: { facts: JSON.stringify(facts) } });
+      const workflow = defineWorkflow({
+        id: "morning-report",
+        name: "Morning Report",
+        steps: [
+          inputStep(),
+          agentStep("reporter", reporterAgent, { input: "Facts: {{input.facts}}" }),
+          outputStep("final", { inputFrom: "nodes.reporter.content" })
+        ]
+      }).workflow;
 
-    if (result.status === "succeeded") {
-      const reportText = result.output;
-      let existing = "";
-      if (fs.existsSync(reportPath)) {
-        existing = fs.readFileSync(reportPath, "utf8");
+      const result = await runner.run(workflow, { input: { facts: JSON.stringify(facts) } });
+
+      if (result.status === "succeeded") {
+        let reportText = result.output;
+        if (facts.note) {
+          reportText = "> " + facts.note + "\n\n" + reportText;
+        }
+        let existing = "";
+        if (fs.existsSync(reportPath)) {
+          existing = fs.readFileSync(reportPath, "utf8");
+        }
+        atomicWrite(reportPath, reportText + "\n\n---\n\n" + existing);
+        return;
+      } else {
+        const errorStep = (result.steps || []).find(s => s.error);
+        lastErrorMsg = errorStep ? JSON.stringify(errorStep.error) : "Workflow failed";
+        log("error", { message: "Morning report attempt failed", model: modelId, reason: lastErrorMsg.slice(0, 500) });
       }
-      atomicWrite(reportPath, reportText + "\n\n---\n\n" + existing);
-    } else {
-      log("error", { message: "Morning report workflow failed" });
+    } catch (err) {
+      lastErrorMsg = err.message;
+      log("error", { message: "Morning report attempt failed", model: modelId, reason: lastErrorMsg.slice(0, 500) });
     }
-  } catch (err) {
-    log("error", { message: "morningReport error: " + err.message });
   }
 }

@@ -10,12 +10,14 @@ const __dirname = path.dirname(__filename);
 const scoutMjsPath = path.resolve(__dirname, "scout.mjs");
 
 function usage() {
-  console.log("Usage: node --env-file=.env src/night.mjs --target <dir> [--hours 6] [--parallel 4] [--runs 5] [--state .omega/night] [--log runs/night.jsonl] [--report reports/morning-report.md] [--max-files N] [--publish-repo owner/name] [--max-fixes 3] [--verify-runs 30]");
+  console.log("Usage: node --env-file=.env src/night.mjs --target <dir> [--hours 6] [--parallel 4] [--runs 5] [--state .omega/night] [--log runs/night.jsonl] [--report reports/morning-report.md] [--max-files N] [--publish-repo owner/name] [--max-fixes 3] [--verify-runs 30] [--report-only] [--note \"text\"]");
 }
 
 const args = process.argv.slice(2);
 let targetDir, hours = 6, parallel = 4, runs = 5, statePath = ".omega/night", logPath = "runs/night.jsonl", reportPath = "reports/morning-report.md", maxFiles;
 let publishRepo, maxFixes = 3, verifyRuns = 30;
+let reportOnly = false;
+let noteText;
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--target") targetDir = args[++i];
@@ -29,6 +31,85 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === "--publish-repo") publishRepo = args[++i];
   else if (args[i] === "--max-fixes") maxFixes = Number.parseInt(args[++i], 10);
   else if (args[i] === "--verify-runs") verifyRuns = Number.parseInt(args[++i], 10);
+  else if (args[i] === "--report-only") reportOnly = true;
+  else if (args[i] === "--note") noteText = args[++i];
+}
+
+function buildFacts(state, cycles, note) {
+  const resultsNotStable = {};
+  for (const [file, res] of Object.entries(state.results)) {
+    if (res.verdict !== "stable") {
+      const { lastError, ...rest } = res;
+      resultsNotStable[file] = rest;
+    }
+  }
+
+  const stableFiles = Object.values(state.results).filter(r => r.verdict === "stable").length;
+  const flakyFiles = Object.values(state.results).filter(r => r.verdict === "flaky").length;
+  const brokenFiles = Object.values(state.results).filter(r => r.verdict === "broken").length;
+
+  const facts = {
+    cycles,
+    filesChecked: Object.keys(state.results).length,
+    testRuns: Object.values(state.results).reduce((acc, r) => acc + (r.runs || 0), 0),
+    results: resultsNotStable,
+    fixes: state.fixes || {},
+    stableFiles,
+    flakyFiles,
+    brokenFiles,
+    platform: process.platform,
+    nodeVersion: process.version
+  };
+  if (note) {
+    facts.note = note;
+  }
+  return facts;
+}
+
+if (reportOnly) {
+  statePath = path.resolve(statePath);
+  const stateFile = path.join(statePath, "state.json");
+  if (!fs.existsSync(stateFile)) {
+    console.error("Error: state.json is missing in state folder");
+    process.exit(1);
+  }
+  let state;
+  try {
+    state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    state.fixes ||= {};
+    state.results ||= {};
+  } catch (e) {
+    console.error("Error: failed to parse state.json");
+    process.exit(1);
+  }
+
+  if (!args.includes("--log")) {
+    logPath = "runs/report.jsonl";
+  }
+  logPath = path.resolve(logPath);
+  reportPath = path.resolve(reportPath);
+
+  fs.mkdirSync(path.dirname(logPath), { recursive: true });
+  fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+
+  const log = (event, data = {}) => {
+    const line = JSON.stringify({ time: new Date().toISOString(), event, ...data });
+    fs.appendFileSync(logPath, line + "\n");
+    console.log(line);
+  };
+
+  log("report_only_start", { statePath });
+
+  const facts = buildFacts(state, state.cycle || 0, noteText);
+
+  await morningReport({
+    reportPath,
+    facts,
+    log
+  });
+
+  log("report_only_done", { reportPath });
+  process.exit(0);
 }
 
 if (!targetDir) {
@@ -256,23 +337,11 @@ if (fs.existsSync(fixCheckpointFile)) {
 let cyclesExecuted = 0;
 
 async function stop(reason) {
-  const resultsNotStable = {};
-  for (const [file, res] of Object.entries(state.results)) {
-    if (res.verdict !== "stable") {
-      const { lastError, ...rest } = res;
-      resultsNotStable[file] = rest;
-    }
-  }
+  const facts = buildFacts(state, cyclesExecuted, noteText);
 
   await morningReport({
     reportPath,
-    facts: {
-      cycles: cyclesExecuted,
-      filesChecked: Object.keys(state.results).length,
-      testRuns: Object.values(state.results).reduce((acc, r) => acc + (r.runs || 0), 0),
-      results: resultsNotStable,
-      fixes: state.fixes
-    },
+    facts,
     log
   });
 

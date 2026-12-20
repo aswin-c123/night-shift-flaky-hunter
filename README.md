@@ -47,6 +47,7 @@ node --env-file=.env src/night.mjs --target ../your-clone --hours 6
 | `--max-files` | all | limit the number of test files |
 | `--publish-repo owner/name` | off | push the fix branch and open a pull request there |
 | `--state`, `--log`, `--report` | `.omega/night`, `runs/night.jsonl`, `reports/morning-report.md` | where files are written |
+| `--report-only`, `--note "text"` | off | rebuild the Morning Report from saved state without running tests (logs to `runs/report.jsonl` unless `--log` is given) |
 
 ## Restart Safety
 After a kill, run the same command; it resumes from `.omega/night` without repeating finished runs.
